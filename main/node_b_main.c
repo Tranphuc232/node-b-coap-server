@@ -1,39 +1,16 @@
 /*
- * NODE B - ESP32-H2 CoAP Server
+ * NODE B - ESP32-H2 CoAP Relay Server
  *
- * Nhan lenh CoAP PUT /relay "ON" hoac "OFF" tu Node A (Border Router)
- * qua mang Thread, dieu khien GPIO12 bat/tat Relay hoac LED.
- *
- * HUONG DAN SU DUNG:
- * -----------------------------------------------------------------
- * 1. Nap firmware nay vao ESP32-H2 (Node B) o COM9
- * 2. Tren Node A (Border Router C6), tao mang Thread:
- *        ot dataset init new
- *        ot dataset commit active
- *        ot ifconfig up
- *        ot thread start
- *    Cho den khi: ot state -> "leader"
- *
- * 3. Tren Node A, lay dataset de chia se:
- *        ot dataset active -x
- *    (copy chuoi hex ra)
- *
- * 4. Tren Node B (H2 nay), nhap dataset va gia nhap mang:
- *        ot dataset set active <dan-chuoi-hex-vua-copy>
- *        ot ifconfig up
- *        ot thread start
- *    Cho den khi: ot state -> "child" hoac "router"
- *
- * 5. Tren Node B, lay dia chi IPv6:
- *        ot ipaddr
- *    (chon dia chi bat dau bang fd... khong phai fe80)
- *
- * 6. Tren Node A, gui lenh bat/tat/doc trang thai relay:
- *        ot coap start
- *        ot coap put <dia-chi-ipv6-cua-B> relay con ON    (Bat relay)
- *        ot coap put <dia-chi-ipv6-cua-B> relay con OFF   (Tat relay)
- *        ot coap get <dia-chi-ipv6-cua-B> relay con       (Doc trang thai ON/OFF)
- * -----------------------------------------------------------------
+ * Tinh nang chuan hoa theo THREAD_MESH_ARCHITECTURE_PLAN.md:
+ * 1. Nhan lenh CoAP PUT /relay "ON" hoac "OFF" tu Border Router Host (S3).
+ * 2. Phim BOOT (GPIO9) nhan giu 3 giay: Xoa sach dataset cu (Reset), bat che do Joiner
+ *    chờ ghép nối 60s voi PSKd "R8K4M9".
+ * 3. Den LED trang thai (GPIO8):
+ *    - Chop tat nhanh 200ms trong 60 giay cho ghep noi.
+ *    - Sang dung (ON) khi da ket noi vao mang Thread thanh cong.
+ *    - Tat khi chua co mang hoac mat ket noi.
+ * 4. SRP Client: Tu dong dang ky va tai dang ky Host "relay-01", Service "_relay._udp:5683".
+ * 5. Tu dong luu NVS va tu dong ket noi lai khi khoi dong.
  */
 
 #include <stdio.h>
@@ -59,33 +36,124 @@
 #include "esp_ot_config.h"
 #include "esp_vfs_eventfd.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "driver/gpio.h"
+
 #include "openthread/coap.h"
 #include "openthread/dataset.h"
 #include "openthread/instance.h"
 #include "openthread/ip6.h"
 #include "openthread/message.h"
 #include "openthread/thread.h"
+#include "openthread/thread_ftd.h"
 #include "openthread/srp_client.h"
 #include "openthread/joiner.h"
-#include "ot_examples_common.h"
 
-#define TAG         "NODE_B"
-#define RELAY_GPIO  GPIO_NUM_12
+#define TAG              "NODE_B_RELAY"
+#define RELAY_GPIO       GPIO_NUM_12
+#define STATUS_LED_GPIO  GPIO_NUM_10 // Chân cắm LED đơn ngoài (Anode (+) qua trở 220-330R vào GPIO10, Cathode (-) nối GND)
+#define PAIR_BUTTON_GPIO GPIO_NUM_9
+#define PAIR_HOLD_US     INT64_C(3000000) // Nhấn giữ đúng 3 giây
 
-/*
- * Cau hinh Active-Low cho Relay:
- * ON  -> muc 0 (keo xuong GND de kich relay)
- * OFF -> muc 1 (keo len VCC de ngat relay)
- */
+#define NODE_SRP_NAME    "relay-01"
+#define NODE_SRP_TYPE    "_relay._udp"
+#define NODE_JOINER_PSKD "DATN2026"
+#define NODE_VENDOR_NAME  "PTIT_SmartHome"
+#define NODE_VENDOR_MODEL "Relay_1CH"
+#define NODE_VENDOR_SW    "v1.0.0"
+
+/* Cau hinh Relay Active-Low */
 #define RELAY_LEVEL_ON   0
 #define RELAY_LEVEL_OFF  1
 
+typedef enum {
+    LED_MODE_OFF,
+    LED_MODE_BLINK_SEARCHING,
+    LED_MODE_BLINK_PAIRING,
+    LED_MODE_SOLID_CONNECTED
+} led_mode_t;
+
+static volatile led_mode_t s_led_mode = LED_MODE_BLINK_SEARCHING;
+static bool s_relay_state = false;
+static QueueHandle_t s_join_result_queue = NULL;
+static otIp6Address s_gateway_addr;
+static bool s_has_gateway_addr = false;
+static void relay_send_state_report_to_gw(bool is_on);
+
 /* ========================================================================= */
-/*  GPIO12 - Relay / LED & State                                             */
+/*  GPIO Relay & LED                                                         */
 /* ========================================================================= */
 
-static bool s_relay_state = false;
+#define NVS_RELAY_NAMESPACE "relay_store"
+#define NVS_RELAY_KEY       "state"
+
+static void relay_save_state_nvs(bool is_on)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_RELAY_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        nvs_set_u8(h, NVS_RELAY_KEY, is_on ? 1 : 0);
+        nvs_commit(h);
+        nvs_close(h);
+        ESP_LOGI(TAG, "Saved relay state to NVS: %s", is_on ? "ON" : "OFF");
+    } else {
+        ESP_LOGW(TAG, "Failed to open NVS for saving relay state: %s", esp_err_to_name(err));
+    }
+}
+
+static bool relay_load_state_nvs(void)
+{
+    nvs_handle_t h;
+    uint8_t val = 0;
+    esp_err_t err = nvs_open(NVS_RELAY_NAMESPACE, NVS_READONLY, &h);
+    if (err == ESP_OK) {
+        err = nvs_get_u8(h, NVS_RELAY_KEY, &val);
+        nvs_close(h);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Loaded relay state from NVS: %s", val ? "ON" : "OFF");
+            return (val != 0);
+        }
+    }
+    ESP_LOGI(TAG, "No relay state in NVS, defaulting to OFF");
+    return false;
+}
+
+static void gateway_addr_save_nvs(const otIp6Address *addr)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_RELAY_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, "gw_addr", addr, sizeof(otIp6Address));
+        nvs_commit(h);
+        nvs_close(h);
+        ESP_LOGI(TAG, "Saved Gateway IPv6 address to NVS");
+    }
+}
+
+static bool gateway_addr_load_nvs(otIp6Address *out_addr)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_RELAY_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(otIp6Address);
+        esp_err_t err = nvs_get_blob(h, "gw_addr", out_addr, &len);
+        nvs_close(h);
+        if (err == ESP_OK && len == sizeof(otIp6Address)) {
+            ESP_LOGI(TAG, "Loaded Gateway IPv6 address from NVS");
+            return true;
+        }
+    }
+    return false;
+}
+
+static void relay_set_state(bool is_on, bool save_nvs)
+{
+    s_relay_state = is_on;
+    gpio_set_level(RELAY_GPIO, is_on ? RELAY_LEVEL_ON : RELAY_LEVEL_OFF);
+    ESP_LOGI(TAG, "Relay switched -> %s (GPIO%d = %d)",
+             is_on ? "ON" : "OFF", RELAY_GPIO, is_on ? RELAY_LEVEL_ON : RELAY_LEVEL_OFF);
+    if (save_nvs) {
+        relay_save_state_nvs(is_on);
+    }
+}
 
 static void relay_gpio_init(void)
 {
@@ -97,9 +165,54 @@ static void relay_gpio_init(void)
         .intr_type    = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&io_conf));
-    gpio_set_level(RELAY_GPIO, RELAY_LEVEL_OFF);
-    s_relay_state = false;
-    ESP_LOGI(TAG, "GPIO%d configured as OUTPUT (Active-Low: ON=0, OFF=1) - initial OFF (level 1)", RELAY_GPIO);
+
+    bool saved_state = relay_load_state_nvs();
+    relay_set_state(saved_state, false);
+    ESP_LOGI(TAG, "Relay GPIO%d initialized (Active-Low) -> Restored state: %s",
+             RELAY_GPIO, saved_state ? "ON" : "OFF");
+}
+
+static void status_led_init(void)
+{
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << STATUS_LED_GPIO),
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&io_conf);
+    gpio_set_level(STATUS_LED_GPIO, 0);
+    ESP_LOGI(TAG, "Single Status LED initialized on GPIO%d", STATUS_LED_GPIO);
+}
+
+static void status_led_task(void *pvParameters)
+{
+    (void)pvParameters;
+    bool blink_state = false;
+    while (1) {
+        switch (s_led_mode) {
+        case LED_MODE_BLINK_PAIRING:
+            blink_state = !blink_state;
+            gpio_set_level(STATUS_LED_GPIO, blink_state ? 1 : 0);
+            vTaskDelay(pdMS_TO_TICKS(200));
+            break;
+        case LED_MODE_BLINK_SEARCHING:
+            blink_state = !blink_state;
+            gpio_set_level(STATUS_LED_GPIO, blink_state ? 1 : 0);
+            vTaskDelay(pdMS_TO_TICKS(400));
+            break;
+        case LED_MODE_SOLID_CONNECTED:
+            gpio_set_level(STATUS_LED_GPIO, 1);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            break;
+        case LED_MODE_OFF:
+        default:
+            gpio_set_level(STATUS_LED_GPIO, 0);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            break;
+        }
+    }
 }
 
 /* ========================================================================= */
@@ -107,12 +220,29 @@ static void relay_gpio_init(void)
 /* ========================================================================= */
 
 static otCoapResource s_relay_resource;
+static otCoapResource s_unpair_resource;
 
-/*
- * Handler duoc goi khi co request CoAP den /relay.
- * - GET: doc trang thai hien tai (tra ve 2.05 Content voi payload "ON" hoac "OFF")
- * - PUT / POST: dieu khien bat/tat relay ("ON", "OFF", "1", "0") -> tra ve 2.04 Changed
- */
+static void unpair_request_handler(void *aContext, otMessage *aMessage,
+                                   const otMessageInfo *aMessageInfo)
+{
+    (void)aContext;
+    otInstance *instance = esp_openthread_get_instance();
+    otMessage *response = otCoapNewMessage(instance, NULL);
+    if (response != NULL) {
+        otCoapMessageInitResponse(response, aMessage, OT_COAP_TYPE_ACKNOWLEDGMENT, OT_COAP_CODE_CHANGED);
+        otCoapSendResponse(instance, response, aMessageInfo);
+    }
+    ESP_LOGW(TAG, "=======================================================");
+    ESP_LOGW(TAG, ">>> RECEIVED REMOTE UNPAIR FROM GATEWAY! ERASING... <<<");
+    ESP_LOGW(TAG, "=======================================================");
+    vTaskDelay(pdMS_TO_TICKS(300));
+    otThreadSetEnabled(instance, false);
+    otIp6SetEnabled(instance, false);
+    otInstanceErasePersistentInfo(instance);
+    relay_set_state(false, true);
+    esp_restart();
+}
+
 static void relay_request_handler(void *aContext, otMessage *aMessage,
                                   const otMessageInfo *aMessageInfo)
 {
@@ -120,10 +250,18 @@ static void relay_request_handler(void *aContext, otMessage *aMessage,
     otCoapCode  code     = otCoapMessageGetCode(aMessage);
     otCoapType  type     = otCoapMessageGetType(aMessage);
 
-    /* --- 1. Xu ly lenh GET: Doc trang thai relay (khong thay doi GPIO) --- */
+    // Lưu lại địa chỉ Gateway để gửi báo cáo trực tiếp (lưu cả vào NVS để nhớ sau khi mất điện)
+    if (aMessageInfo != NULL) {
+        if (!s_has_gateway_addr || memcmp(&s_gateway_addr, &aMessageInfo->mPeerAddr, sizeof(otIp6Address)) != 0) {
+            s_gateway_addr = aMessageInfo->mPeerAddr;
+            s_has_gateway_addr = true;
+            gateway_addr_save_nvs(&s_gateway_addr);
+        }
+    }
+
+    // GET /relay: Trả về trạng thái hiện tại ("ON" hoặc "OFF")
     if (code == OT_COAP_CODE_GET) {
-        ESP_LOGI(TAG, "Received GET /relay -> current state: %s",
-                 s_relay_state ? "ON" : "OFF");
+        ESP_LOGI(TAG, "CoAP GET /relay -> State: %s", s_relay_state ? "ON" : "OFF");
 
         otMessage *response = otCoapNewMessage(instance, NULL);
         if (response != NULL) {
@@ -131,104 +269,90 @@ static void relay_request_handler(void *aContext, otMessage *aMessage,
                                        ? OT_COAP_TYPE_ACKNOWLEDGMENT
                                        : OT_COAP_TYPE_NON_CONFIRMABLE;
 
-            otError err = otCoapMessageInitResponse(response, aMessage,
-                                                    resp_type,
-                                                    OT_COAP_CODE_CONTENT);
+            otError err = otCoapMessageInitResponse(response, aMessage, resp_type, OT_COAP_CODE_CONTENT);
             if (err == OT_ERROR_NONE) {
-                otCoapMessageSetPayloadMarker(response);
-                const char *resp_text = s_relay_state ? "ON" : "OFF";
-                otMessageAppend(response, resp_text, (uint16_t)strlen(resp_text));
-                otCoapSendResponse(instance, response, aMessageInfo);
-                ESP_LOGI(TAG, "Sent CoAP 2.05 CONTENT: \"%s\"", resp_text);
-            } else {
+                err = otCoapMessageSetPayloadMarker(response);
+            }
+            const char *payload_text = s_relay_state ? "ON" : "OFF";
+            if (err == OT_ERROR_NONE) {
+                err = otMessageAppend(response, payload_text, (uint16_t)strlen(payload_text));
+            }
+            if (err == OT_ERROR_NONE) {
+                err = otCoapSendResponse(instance, response, aMessageInfo);
+            }
+            if (err != OT_ERROR_NONE) {
                 otMessageFree(response);
             }
         }
         return;
     }
 
-    /* --- 2. Xu ly lenh PUT hoac POST: Dieu khien relay --- */
+    // PUT / POST /relay: Nhận lệnh điều khiển ("ON", "OFF", "1", "0")
     if (code == OT_COAP_CODE_PUT || code == OT_COAP_CODE_POST) {
-        /* Doc payload */
-        char     payload[16] = {0};
+        char payload[16] = {0};
         uint16_t offset = otMessageGetOffset(aMessage);
         uint16_t length = otMessageGetLength(aMessage) - offset;
-        if (length > sizeof(payload) - 1) {
-            length = sizeof(payload) - 1;
+        if (length > 0 && length < sizeof(payload)) {
+            otMessageRead(aMessage, offset, payload, length);
+            payload[length] = '\0';
         }
-        otMessageRead(aMessage, offset, payload, length);
-        payload[length] = '\0';
 
-        bool new_state = false;
-        bool valid     = true;
-
+        bool target_on = s_relay_state;
         if (strcasecmp(payload, "ON") == 0 || strcmp(payload, "1") == 0) {
-            new_state = true;
+            target_on = true;
         } else if (strcasecmp(payload, "OFF") == 0 || strcmp(payload, "0") == 0) {
-            new_state = false;
+            target_on = false;
         } else {
-            ESP_LOGW(TAG, "Unknown payload: \"%s\" (expected ON/OFF/1/0)", payload);
-            valid = false;
+            ESP_LOGW(TAG, "Unknown CoAP payload: '%s'", payload);
         }
 
-        if (valid) {
-            s_relay_state = new_state;
-            uint32_t level = s_relay_state ? RELAY_LEVEL_ON : RELAY_LEVEL_OFF;
-            gpio_set_level(RELAY_GPIO, level);
-            ESP_LOGI(TAG, "============================================");
-            ESP_LOGI(TAG, "  RELAY %s  (GPIO%d = %lu)",
-                     s_relay_state ? "ON " : "OFF", RELAY_GPIO, (unsigned long)level);
-            ESP_LOGI(TAG, "============================================");
-        }
+        relay_set_state(target_on, true);
 
-        /* Gui CoAP response (ACK) neu client yeu cau Confirmable */
-        if (type == OT_COAP_TYPE_CONFIRMABLE) {
-            otMessage *response = otCoapNewMessage(instance, NULL);
-            if (response != NULL) {
-                otCoapCode resp_code = valid ? OT_COAP_CODE_CHANGED
-                                             : OT_COAP_CODE_BAD_REQUEST;
-                otError err = otCoapMessageInitResponse(response, aMessage,
-                                                        OT_COAP_TYPE_ACKNOWLEDGMENT,
-                                                        resp_code);
-                if (err == OT_ERROR_NONE) {
-                    otCoapMessageSetPayloadMarker(response);
-                    const char *resp_text = valid ? (s_relay_state ? "ON" : "OFF") : "ERROR";
-                    otMessageAppend(response, resp_text, (uint16_t)strlen(resp_text));
-                    otCoapSendResponse(instance, response, aMessageInfo);
-                    ESP_LOGI(TAG, "Sent CoAP ACK (2.04 CHANGED) with payload: \"%s\"", resp_text);
-                } else {
-                    otMessageFree(response);
-                }
+        otMessage *response = otCoapNewMessage(instance, NULL);
+        if (response != NULL) {
+            otCoapType resp_type = (type == OT_COAP_TYPE_CONFIRMABLE)
+                                       ? OT_COAP_TYPE_ACKNOWLEDGMENT
+                                       : OT_COAP_TYPE_NON_CONFIRMABLE;
+
+            otError err = otCoapMessageInitResponse(response, aMessage, resp_type, OT_COAP_CODE_CHANGED);
+            if (err == OT_ERROR_NONE) {
+                err = otCoapMessageSetPayloadMarker(response);
+            }
+            const char *resp_text = s_relay_state ? "ON" : "OFF";
+            if (err == OT_ERROR_NONE) {
+                err = otMessageAppend(response, resp_text, (uint16_t)strlen(resp_text));
+            }
+            if (err == OT_ERROR_NONE) {
+                err = otCoapSendResponse(instance, response, aMessageInfo);
+            }
+            if (err != OT_ERROR_NONE) {
+                otMessageFree(response);
             }
         }
         return;
     }
-
-    ESP_LOGW(TAG, "Received unsupported CoAP code %d on /relay, ignoring", code);
 }
 
 static void coap_server_init(void)
 {
     otInstance *instance = esp_openthread_get_instance();
-
     memset(&s_relay_resource, 0, sizeof(s_relay_resource));
     s_relay_resource.mUriPath = "relay";
     s_relay_resource.mHandler = relay_request_handler;
-    s_relay_resource.mContext = NULL;
-    s_relay_resource.mNext   = NULL;
-
     otCoapAddResource(instance, &s_relay_resource);
-    otCoapStart(instance, OT_DEFAULT_COAP_PORT);
 
-    ESP_LOGI(TAG, "CoAP server started - port %d, resource: /relay", OT_DEFAULT_COAP_PORT);
+    memset(&s_unpair_resource, 0, sizeof(s_unpair_resource));
+    s_unpair_resource.mUriPath = "unpair";
+    s_unpair_resource.mHandler = unpair_request_handler;
+    otCoapAddResource(instance, &s_unpair_resource);
+
+    otCoapStart(instance, OT_DEFAULT_COAP_PORT);
+    ESP_LOGI(TAG, "CoAP server started on port %d, URIs: /relay, /unpair", OT_DEFAULT_COAP_PORT);
 }
 
 /* ========================================================================= */
-/*  SRP Client Registration                                                  */
+/*  SRP Client Registration (Dynamic Re-registration on network state change)*/
 /* ========================================================================= */
-
-#define NODE_SRP_NAME "relay-01"
-#define NODE_SRP_TYPE "_relay._udp"
 
 static otIp6Address s_node_srp_ipv6;
 static otSrpClientService s_node_srp_service = {
@@ -237,7 +361,6 @@ static otSrpClientService s_node_srp_service = {
     .mPort         = 5683,
 };
 
-/* Hàm này chỉ được gọi khi đã giữ OpenThread lock. */
 static otError node_srp_register_locked(otInstance *instance)
 {
     otError err = otSrpClientSetHostName(instance, NODE_SRP_NAME);
@@ -252,50 +375,123 @@ static otError node_srp_register_locked(otInstance *instance)
         return err;
     }
     err = otSrpClientAddService(instance, &s_node_srp_service);
-    if (err != OT_ERROR_NONE) {
+    if (err != OT_ERROR_NONE && err != OT_ERROR_ALREADY) {
         ESP_LOGE(TAG, "SRP AddService failed: %d", (int)err);
         return err;
     }
+    otSrpClientSetLeaseInterval(instance, 30);
+    otSrpClientSetKeyLeaseInterval(instance, 120);
     otSrpClientEnableAutoStartMode(instance, NULL, NULL);
+    ESP_LOGI(TAG, "SRP client registered: %s (%s) port %d", NODE_SRP_NAME, NODE_SRP_TYPE, 5683);
     return OT_ERROR_NONE;
 }
 
-static void node_srp_task(void *arg)
+static void relay_announce_task(void *pvParameters)
 {
-    (void)arg;
-    for (;;) {
-        bool attempted = false;
-        otError err = OT_ERROR_NONE;
-        if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-            otInstance *instance = esp_openthread_get_instance();
-            if (instance != NULL) {
-                otDeviceRole role = otThreadGetDeviceRole(instance);
-                if (role == OT_DEVICE_ROLE_CHILD || role == OT_DEVICE_ROLE_ROUTER || role == OT_DEVICE_ROLE_LEADER) {
-                    err = node_srp_register_locked(instance);
-                    attempted = true;
-                }
-            }
+    uint8_t retries = 3;
+    while (retries-- > 0) {
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        if (esp_openthread_lock_acquire(pdMS_TO_TICKS(200))) {
+            otInstance *inst = esp_openthread_get_instance();
+            bool attached = (inst != NULL && otThreadGetDeviceRole(inst) >= OT_DEVICE_ROLE_CHILD);
             esp_openthread_lock_release();
-        }
-        if (attempted) {
-            if (err == OT_ERROR_NONE) {
-                ESP_LOGI(TAG, "SRP registration initiated: %s (%s)", NODE_SRP_NAME, NODE_SRP_TYPE);
+            if (attached) {
+                ESP_LOGI(TAG, ">>> Sending Relay Boot Announcement (retries left: %d) <<<", retries);
+                relay_send_state_report_to_gw(s_relay_state);
             }
-            break;
         }
-        vTaskDelay(pdMS_TO_TICKS(500));
     }
     vTaskDelete(NULL);
 }
 
+static void ot_state_changed_cb(otChangedFlags aFlags, void *aContext)
+{
+    (void)aContext;
+    static bool s_announce_started = false;
+    if ((aFlags & OT_CHANGED_THREAD_ROLE) || (aFlags & OT_CHANGED_THREAD_NETDATA)) {
+        otInstance *instance = esp_openthread_get_instance();
+        if (instance != NULL) {
+            otDeviceRole role = otThreadGetDeviceRole(instance);
+            ESP_LOGI(TAG, "Thread Role / NetData Changed -> %s (flags=0x%08lx)", otThreadDeviceRoleToString(role), (unsigned long)aFlags);
+            if (role == OT_DEVICE_ROLE_CHILD || role == OT_DEVICE_ROLE_ROUTER || role == OT_DEVICE_ROLE_LEADER) {
+                s_led_mode = LED_MODE_SOLID_CONNECTED;
+                node_srp_register_locked(instance);
+                relay_send_state_report_to_gw(s_relay_state); // Báo cáo ngay cho Gateway khi vừa vào mạng
+                if (!s_announce_started) {
+                    s_announce_started = true;
+                    xTaskCreate(relay_announce_task, "rel_ann", 3072, NULL, 3, NULL);
+                }
+            } else if (role == OT_DEVICE_ROLE_DETACHED || role == OT_DEVICE_ROLE_DISABLED) {
+                s_announce_started = false;
+                if (s_led_mode != LED_MODE_BLINK_PAIRING) {
+                    s_led_mode = LED_MODE_BLINK_SEARCHING;
+                }
+            }
+        }
+    }
+}
+
 /* ========================================================================= */
-/*  Pair Button (BOOT GPIO9) Long Press Handling & Joiner                    */
+/*  Pair Button (BOOT GPIO9): Short Press Toggle Relay & Long Press 3s Pair  */
 /* ========================================================================= */
 
-#define PAIR_BUTTON_GPIO GPIO_NUM_9
-#define PAIR_HOLD_US     INT64_C(2000000)
+static bool relay_get_gateway_ip(otInstance *instance, otIp6Address *out_addr)
+{
+    // Ưu tiên 1: Lấy địa chỉ SRP Server từ Thread Network Data (Border Router Gateway là SRP Server)
+    const otSockAddr *srp_srv = otSrpClientGetServerAddress(instance);
+    if (srp_srv != NULL && !otIp6IsAddressUnspecified(&srp_srv->mAddress)) {
+        *out_addr = srp_srv->mAddress;
+        return true;
+    }
+    // Ưu tiên 2: Sử dụng địa chỉ Mesh-Local EID của Gateway đã học được qua CoAP hoặc tải từ NVS
+    if (s_has_gateway_addr && !otIp6IsAddressUnspecified(&s_gateway_addr)) {
+        *out_addr = s_gateway_addr;
+        return true;
+    }
+    return false;
+}
 
-static QueueHandle_t s_join_result_queue = NULL;
+static void relay_send_state_report_to_gw(bool is_on)
+{
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(500))) {
+        return;
+    }
+    otInstance *instance = esp_openthread_get_instance();
+    if (instance == NULL) {
+        esp_openthread_lock_release();
+        return;
+    }
+
+    otMessageInfo msg_info = {0};
+    msg_info.mPeerPort = 5683;
+
+    otIp6Address gw_addr;
+    if (relay_get_gateway_ip(instance, &gw_addr)) {
+        msg_info.mPeerAddr = gw_addr;
+    } else {
+        // Fallback: Realm-Local All-Routers Multicast ff03::2 nếu chưa có địa chỉ unicast
+        otIp6AddressFromString("ff03::2", &msg_info.mPeerAddr);
+    }
+
+    otMessage *msg = otCoapNewMessage(instance, NULL);
+    if (msg != NULL) {
+        otCoapMessageInit(msg, OT_COAP_TYPE_NON_CONFIRMABLE, OT_COAP_CODE_POST);
+        otCoapMessageAppendUriPathOptions(msg, "report");
+        otCoapMessageSetPayloadMarker(msg);
+        char payload[32];
+        snprintf(payload, sizeof(payload), "relay:%d", is_on ? 1 : 0);
+        otMessageAppend(msg, payload, (uint16_t)strlen(payload));
+
+        otError err = otCoapSendRequest(instance, msg, &msg_info, NULL, NULL);
+        if (err != OT_ERROR_NONE) {
+            otMessageFree(msg);
+            ESP_LOGW(TAG, "otCoapSendRequest report failed: %d", (int)err);
+        } else {
+            ESP_LOGI(TAG, "Reported relay state -> Gateway: %s", payload);
+        }
+    }
+    esp_openthread_lock_release();
+}
 
 static void pair_join_callback(otError result, void *context)
 {
@@ -305,146 +501,219 @@ static void pair_join_callback(otError result, void *context)
     }
 }
 
-static void pair_try_join(void)
+static void pair_reset_and_join(void)
 {
+    ESP_LOGI(TAG, "=======================================================");
+    ESP_LOGI(TAG, ">>> BOOT 3s: RESET THREAD DATASET & STARTING JOINER <<<");
+    ESP_LOGI(TAG, ">>> PSKd: '%s' | Device: '%s' | Timeout: 60s      <<<", NODE_JOINER_PSKD, NODE_SRP_NAME);
+    ESP_LOGI(TAG, "=======================================================");
+
     if (!esp_openthread_lock_acquire(portMAX_DELAY)) {
-        ESP_LOGE(TAG, "Cannot acquire OpenThread lock for pairing");
         return;
     }
-
     otInstance *instance = esp_openthread_get_instance();
     if (instance == NULL) {
         esp_openthread_lock_release();
         return;
     }
 
-    if (otDatasetIsCommissioned(instance)) {
-        esp_openthread_lock_release();
-        ESP_LOGI(TAG, "PAIR_SKIPPED_ALREADY_COMMISSIONED");
-        return;
-    }
+    // 1. Ngắt mạng Thread và xóa sạch dataset cũ khỏi NVS
+    otThreadSetEnabled(instance, false);
+    otIp6SetEnabled(instance, false);
+    otInstanceErasePersistentInfo(instance);
+    relay_set_state(false, true);
 
-    /* Bat IPv6 neu chua bat */
-    if (!otIp6IsEnabled(instance)) {
-        otError ip_err = otIp6SetEnabled(instance, true);
-        if (ip_err != OT_ERROR_NONE) {
-            ESP_LOGE(TAG, "PAIR_FAILED: otIp6SetEnabled error=%d", (int)ip_err);
-            esp_openthread_lock_release();
-            return;
-        }
-    }
-
-    /* Xoa event cu trong queue truoc khi bat dau lan ghep moi */
-    if (s_join_result_queue != NULL) {
-        xQueueReset(s_join_result_queue);
-    }
-
-    otError err = otJoinerStart(instance, "R8K4M9", NULL, NULL, NULL, NULL, NULL, pair_join_callback, NULL);
+    // 2. Bật IPv6
+    otIp6SetEnabled(instance, true);
     esp_openthread_lock_release();
 
-    if (err != OT_ERROR_NONE) {
-        ESP_LOGE(TAG, "PAIR_START_FAILED: error=%d", (int)err);
-        return;
-    }
+    // 3. Chuyển LED sang chế độ nhấp nháy 200ms
+    s_led_mode = LED_MODE_BLINK_PAIRING;
 
-    ESP_LOGI(TAG, "PAIR_STARTED: Joiner running (waiting up to 60s)...");
+    // 4. Vòng lặp Joiner liên tục trong toàn bộ cửa sổ 60 giây (tự động thử lại nếu Commissioner chưa mở)
+    int64_t start_ms = esp_timer_get_time() / 1000;
+    bool join_success = false;
+    uint32_t attempt = 0;
 
-    /* Cho ket qua tu callback toi da 60 giay (ngoai OpenThread lock) */
-    otError join_result = OT_ERROR_NONE;
-    BaseType_t recv = xQueueReceive(s_join_result_queue, &join_result, pdMS_TO_TICKS(60000));
-
-    if (recv == pdTRUE) {
-        if (join_result == OT_ERROR_NONE) {
-            if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-                otError th_err = otThreadSetEnabled(instance, true);
-                esp_openthread_lock_release();
-                if (th_err == OT_ERROR_NONE) {
-                    ESP_LOGI(TAG, "PAIR_SUCCESS: Commissioning done, Thread enabled!");
-                } else {
-                    ESP_LOGE(TAG, "PAIR_SUCCESS but otThreadSetEnabled failed: %d", (int)th_err);
-                }
-            }
-        } else {
-            ESP_LOGE(TAG, "PAIR_FAILED: error=%d", (int)join_result);
+    while ((esp_timer_get_time() / 1000 - start_ms) < 60000) {
+        attempt++;
+        if (s_join_result_queue != NULL) {
+            xQueueReset(s_join_result_queue);
         }
-        return;
+
+        if (!esp_openthread_lock_acquire(portMAX_DELAY)) {
+            break;
+        }
+        otJoinerStop(instance);
+        otError err = otJoinerStart(instance, NODE_JOINER_PSKD, NULL,
+                                    NODE_VENDOR_NAME, NODE_VENDOR_MODEL, NODE_VENDOR_SW,
+                                    NULL, pair_join_callback, NULL);
+        esp_openthread_lock_release();
+
+        if (err != OT_ERROR_NONE && err != OT_ERROR_BUSY) {
+            ESP_LOGE(TAG, "otJoinerStart failed: %d", (int)err);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        ESP_LOGI(TAG, "Joiner scan attempt #%lu started (elapsed: %lld s / 60s)...",
+                 (unsigned long)attempt, (esp_timer_get_time() / 1000 - start_ms) / 1000);
+
+        otError join_result = OT_ERROR_GENERIC;
+        BaseType_t recv = xQueueReceive(s_join_result_queue, &join_result, pdMS_TO_TICKS(35000));
+
+        if (recv == pdTRUE && join_result == OT_ERROR_NONE) {
+            join_success = true;
+            ESP_LOGI(TAG, ">>> JOINER SUCCESS on attempt #%lu! <<<", (unsigned long)attempt);
+            break;
+        }
+
+        ESP_LOGI(TAG, "Joiner scan attempt #%lu ended with result=%d (recv=%d). Retrying within 60s window...",
+                 (unsigned long)attempt, (int)join_result, (int)recv);
+
+        vTaskDelay(pdMS_TO_TICKS(500));
     }
 
-    /* Neu het 60s, lay lai lock va kiem tra queue lan cuoi voi timeout 0 */
-    if (esp_openthread_lock_acquire(portMAX_DELAY)) {
-        if (xQueueReceive(s_join_result_queue, &join_result, 0) == pdTRUE) {
-            if (join_result == OT_ERROR_NONE) {
-                otError th_err = otThreadSetEnabled(instance, true);
-                esp_openthread_lock_release();
-                if (th_err == OT_ERROR_NONE) {
-                    ESP_LOGI(TAG, "PAIR_SUCCESS: Commissioning done, Thread enabled!");
-                } else {
-                    ESP_LOGE(TAG, "PAIR_SUCCESS but otThreadSetEnabled failed: %d", (int)th_err);
-                }
-            } else {
-                esp_openthread_lock_release();
-                ESP_LOGE(TAG, "PAIR_FAILED: error=%d", (int)join_result);
-            }
-        } else {
+    if (join_success) {
+        ESP_LOGI(TAG, ">>> PAIR SUCCESS! Joined Thread network. Enabling Thread... <<<");
+        if (esp_openthread_lock_acquire(portMAX_DELAY)) {
+            otThreadSetEnabled(instance, true);
+            esp_openthread_lock_release();
+        }
+        s_led_mode = LED_MODE_SOLID_CONNECTED;
+        vTaskDelay(pdMS_TO_TICKS(500));
+        relay_send_state_report_to_gw(s_relay_state);
+    } else {
+        ESP_LOGW(TAG, ">>> PAIR TIMEOUT: 60s expired, no Commissioner found <<<");
+        if (esp_openthread_lock_acquire(portMAX_DELAY)) {
             otJoinerStop(instance);
             esp_openthread_lock_release();
-            ESP_LOGW(TAG, "PAIR_TIMEOUT");
         }
+        s_led_mode = LED_MODE_BLINK_SEARCHING;
     }
 }
 
 static void pair_button_task(void *arg)
 {
     (void)arg;
-    int64_t pressed_since = -1;
-    unsigned released_samples = 0;
-    bool fired = false;
+    int64_t press_start_us = -1;
+    bool long_pressed = false;
 
     for (;;) {
         if (gpio_get_level(PAIR_BUTTON_GPIO) == 0) {
-            released_samples = 0;
             int64_t now = esp_timer_get_time();
-            if (pressed_since < 0) {
-                pressed_since = now;
-            }
-            if (!fired && now - pressed_since >= PAIR_HOLD_US) {
-                fired = true;
-                ESP_LOGI(TAG, "PAIR_BUTTON_LONG_PRESS");
-                pair_try_join();
+            if (press_start_us < 0) {
+                press_start_us = now;
+            } else if (!long_pressed && (now - press_start_us >= PAIR_HOLD_US)) {
+                long_pressed = true;
+                pair_reset_and_join();
             }
         } else {
-            pressed_since = -1;
-            // Chỉ cho phép lần nhấn mới sau khi nút đã thả ổn định.
-            if (released_samples < 3 && ++released_samples == 3) {
-                fired = false;
+            if (press_start_us > 0 && !long_pressed) {
+                int64_t duration_ms = (esp_timer_get_time() - press_start_us) / 1000;
+                if (duration_ms >= 50 && duration_ms < 2000) {
+                    // Nhấn nhả dưới 2s -> Đảo trạng thái Relay tại chỗ, lưu NVS & gửi báo cáo về Gateway
+                    relay_set_state(!s_relay_state, true);
+                    ESP_LOGI(TAG, "Local BOOT button pressed (%lld ms) -> Relay switched to %s (GPIO%d = %d)",
+                             duration_ms, s_relay_state ? "ON" : "OFF", RELAY_GPIO, s_relay_state ? RELAY_LEVEL_ON : RELAY_LEVEL_OFF);
+                    relay_send_state_report_to_gw(s_relay_state);
+                }
             }
+            press_start_us = -1;
+            long_pressed = false;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
 static void pair_button_start(void)
 {
     s_join_result_queue = xQueueCreate(1, sizeof(otError));
-    if (s_join_result_queue == NULL) {
-        ESP_LOGE(TAG, "Cannot create join result queue");
-        return;
-    }
-
     const gpio_config_t cfg = {
-        .pin_bit_mask = 1ULL << PAIR_BUTTON_GPIO,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pin_bit_mask = (1ULL << PAIR_BUTTON_GPIO),
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&cfg));
+    gpio_config(&cfg);
+    xTaskCreate(pair_button_task, "pair_btn", 4096, NULL, 4, NULL);
+}
 
-    if (xTaskCreate(pair_button_task, "pair_button", 4096, NULL, 4, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Cannot create pair button task");
-        vQueueDelete(s_join_result_queue);
-        s_join_result_queue = NULL;
+/* ========================================================================= */
+/*  OpenThread Task Worker & Netif                                           */
+/* ========================================================================= */
+
+static esp_netif_t *init_openthread_netif(const esp_openthread_platform_config_t *config)
+{
+    esp_netif_config_t cfg = ESP_NETIF_DEFAULT_OPENTHREAD();
+    esp_netif_t *netif = esp_netif_new(&cfg);
+    assert(netif != NULL);
+    ESP_ERROR_CHECK(esp_netif_attach(netif, esp_openthread_netif_glue_init(config)));
+    return netif;
+}
+
+static void relay_heartbeat_task(void *pvParameters)
+{
+    (void)pvParameters;
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(30000));
+        if (esp_openthread_lock_acquire(pdMS_TO_TICKS(200))) {
+            otInstance *instance = esp_openthread_get_instance();
+            bool attached = (instance != NULL && otThreadGetDeviceRole(instance) >= OT_DEVICE_ROLE_CHILD);
+            esp_openthread_lock_release();
+            if (attached) {
+                relay_send_state_report_to_gw(s_relay_state);
+            }
+        }
     }
+}
+
+static void ot_task_worker(void *aContext)
+{
+    esp_openthread_platform_config_t config = {
+        .radio_config = ESP_OPENTHREAD_DEFAULT_RADIO_CONFIG(),
+        .host_config  = ESP_OPENTHREAD_DEFAULT_HOST_CONFIG(),
+        .port_config  = ESP_OPENTHREAD_DEFAULT_PORT_CONFIG(),
+    };
+
+    ESP_ERROR_CHECK(esp_openthread_init(&config));
+
+    esp_netif_t *openthread_netif = init_openthread_netif(&config);
+    esp_netif_set_default_netif(openthread_netif);
+
+    esp_openthread_lock_acquire(portMAX_DELAY);
+    otInstance *instance = esp_openthread_get_instance();
+    coap_server_init();
+    otThreadSetLocalLeaderWeight(instance, 0); // Không bao giờ tự phong Leader gây chia cắt phân vùng (Partition Split)
+    otSetStateChangedCallback(instance, ot_state_changed_cb, NULL);
+
+    if (otDatasetIsCommissioned(instance)) {
+        ESP_LOGI(TAG, "Saved Thread network found in NVS -> Auto-reconnecting...");
+        otIp6SetEnabled(instance, true);
+        otThreadSetEnabled(instance, true);
+    } else {
+        ESP_LOGW(TAG, "No Thread network in NVS -> Hold BOOT for 3s to Pair with Gateway.");
+    }
+    esp_openthread_lock_release();
+
+    pair_button_start();
+    xTaskCreate(relay_heartbeat_task, "relay_hb", 3072, NULL, 2, NULL);
+
+    ESP_LOGI(TAG, "=================================================");
+    ESP_LOGI(TAG, "  NODE B (Relay) READY!");
+    ESP_LOGI(TAG, "  Relay GPIO: %d | LED GPIO: %d | BOOT: %d", RELAY_GPIO, STATUS_LED_GPIO, PAIR_BUTTON_GPIO);
+    ESP_LOGI(TAG, "  PSKd: %s | SRP Host: %s", NODE_JOINER_PSKD, NODE_SRP_NAME);
+    ESP_LOGI(TAG, "=================================================");
+
+    // Run OpenThread main loop (blocks indefinitely)
+    esp_openthread_launch_mainloop();
+
+    // Clean up if it ever exits
+    esp_openthread_netif_glue_deinit();
+    esp_netif_destroy(openthread_netif);
+    vTaskDelete(NULL);
 }
 
 /* ========================================================================= */
@@ -453,9 +722,8 @@ static void pair_button_start(void)
 
 void app_main(void)
 {
-    /* --- 1. Khoi tao he thong --- */
     esp_vfs_eventfd_config_t eventfd_config = {
-        .max_fds = 3, /* netif + task queue + radio */
+        .max_fds = 3,
     };
 
     ESP_ERROR_CHECK(nvs_flash_init());
@@ -463,67 +731,10 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_vfs_eventfd_register(&eventfd_config));
 
-    /* --- 2. Khoi tao GPIO12 cho Relay/LED --- */
     relay_gpio_init();
+    s_has_gateway_addr = gateway_addr_load_nvs(&s_gateway_addr);
+    status_led_init();
+    xTaskCreate(status_led_task, "status_led", 2048, NULL, 2, NULL);
 
-    /* --- 3. Bat CLI de cau hinh mang Thread --- */
-#if CONFIG_OPENTHREAD_CLI
-    ot_console_start();
-    ot_register_external_commands();
-#endif
-
-    /* --- 4. Khoi dong OpenThread (native radio tren H2) --- */
-    static esp_openthread_config_t config = {
-#if CONFIG_OPENTHREAD_PLATFORM_NETIF
-        .netif_config = ESP_NETIF_DEFAULT_OPENTHREAD(),
-#endif
-        .platform_config = {
-            .radio_config = ESP_OPENTHREAD_DEFAULT_RADIO_CONFIG(),
-            .host_config  = ESP_OPENTHREAD_DEFAULT_HOST_CONFIG(),
-            .port_config  = ESP_OPENTHREAD_DEFAULT_PORT_CONFIG(),
-        },
-    };
-
-    ESP_ERROR_CHECK(esp_openthread_start(&config));
-
-    /* --- 5. Dang ky CoAP server & Tu dong ket noi lai mang Thread (Auto-Reconnect) --- */
-    esp_openthread_lock_acquire(portMAX_DELAY);
-    coap_server_init();
-
-    otInstance *instance = esp_openthread_get_instance();
-    if (otDatasetIsCommissioned(instance)) {
-        ESP_LOGI(TAG, "Saved Thread network found in NVS - auto reconnecting...");
-        otError err = otIp6SetEnabled(instance, true);
-        if (err == OT_ERROR_NONE) {
-            err = otThreadSetEnabled(instance, true);
-        }
-        if (err == OT_ERROR_NONE) {
-            ESP_LOGI(TAG, "Thread auto-start OK!");
-        } else {
-            ESP_LOGE(TAG, "Thread auto-start failed (error %d)", err);
-        }
-    } else {
-        ESP_LOGW(TAG, "No Thread dataset in NVS - waiting for commissioning via CLI");
-    }
-    esp_openthread_lock_release();
-
-    if (xTaskCreate(node_srp_task, "node_srp", 3072, NULL, 4, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Cannot create SRP task");
-    }
-
-    /* --- 6. Task xu ly nut nhan BOOT (Pair Button) --- */
-    pair_button_start();
-
-    /* --- 7. In huong dan --- */
-    ESP_LOGI(TAG, "");
-    ESP_LOGI(TAG, "=============================================");
-    ESP_LOGI(TAG, "  NODE B (CoAP Relay Server) READY!");
-    ESP_LOGI(TAG, "  Relay/LED pin: GPIO%d (Active-Low)", RELAY_GPIO);
-    ESP_LOGI(TAG, "=============================================");
-    ESP_LOGI(TAG, "");
-    ESP_LOGI(TAG, "Neu chua co dataset, gia nhap mang bang lenh CLI:");
-    ESP_LOGI(TAG, "  ot dataset set active <hex-tu-Border-Router>");
-    ESP_LOGI(TAG, "  ot ifconfig up");
-    ESP_LOGI(TAG, "  ot thread start");
-    ESP_LOGI(TAG, "");
+    xTaskCreate(ot_task_worker, "ot_worker", 10240, NULL, 5, NULL);
 }
