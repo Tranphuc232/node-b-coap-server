@@ -46,6 +46,7 @@
 #include "openthread/ip6.h"
 #include "openthread/message.h"
 #include "openthread/thread.h"
+#include "openthread/link.h"
 #include "openthread/thread_ftd.h"
 #include "openthread/srp_client.h"
 #include "openthread/joiner.h"
@@ -85,6 +86,7 @@ static otIp6Address s_gateway_addr;
 static bool s_has_gateway_addr = false;
 static volatile bool s_pairing_in_progress = false;
 static volatile bool s_announce_acked = false;
+static volatile bool s_announce_pending = false;
 static volatile bool s_announce_started = false;
 static volatile bool s_announce_in_flight = false;
 static volatile bool s_was_attached = false;
@@ -247,22 +249,43 @@ static void unpair_request_handler(void *aContext, otMessage *aMessage,
 {
     (void)aContext;
     otInstance *instance = esp_openthread_get_instance();
+    if (instance == NULL || aMessageInfo == NULL) return;
+
+    uint16_t offset = otMessageGetOffset(aMessage);
+    uint16_t length = otMessageGetLength(aMessage) - offset;
+    char requested_id[20] = {0};
+    bool id_matches = false;
+    if (otCoapMessageGetCode(aMessage) == OT_COAP_CODE_POST && length == 19 &&
+        otMessageRead(aMessage, offset, requested_id, length) == length &&
+        memcmp(requested_id, "id=", 3) == 0) {
+        const otExtAddress *joiner_id = otJoinerGetId(instance);
+        if (joiner_id != NULL) {
+            char own_id[17];
+            snprintf(own_id, sizeof(own_id), "%02x%02x%02x%02x%02x%02x%02x%02x",
+                     joiner_id->m8[0], joiner_id->m8[1], joiner_id->m8[2], joiner_id->m8[3],
+                     joiner_id->m8[4], joiner_id->m8[5], joiner_id->m8[6], joiner_id->m8[7]);
+            id_matches = memcmp(requested_id + 3, own_id, 16) == 0;
+        }
+    }
+
+    otCoapCode code = id_matches ? OT_COAP_CODE_CHANGED : OT_COAP_CODE_FORBIDDEN;
     otCoapType resp_type = (otCoapMessageGetType(aMessage) == OT_COAP_TYPE_CONFIRMABLE)
                                ? OT_COAP_TYPE_ACKNOWLEDGMENT
                                : OT_COAP_TYPE_NON_CONFIRMABLE;
     otMessage *response = otCoapNewMessage(instance, NULL);
-    if (response != NULL) {
-        if (otCoapMessageInitResponse(response, aMessage, resp_type, OT_COAP_CODE_CHANGED) == OT_ERROR_NONE) {
-            if (otCoapSendResponse(instance, response, aMessageInfo) != OT_ERROR_NONE) {
-                otMessageFree(response);
-            }
-        } else {
-            otMessageFree(response);
-        }
+    if (response == NULL) return;
+    otError err = otCoapMessageInitResponse(response, aMessage, resp_type, code);
+    if (err == OT_ERROR_NONE) err = otCoapSendResponse(instance, response, aMessageInfo);
+    if (err != OT_ERROR_NONE) {
+        otMessageFree(response);
+        return;
     }
-    ESP_LOGW(TAG, "=======================================================");
-    ESP_LOGW(TAG, ">>> RECEIVED REMOTE UNPAIR FROM GATEWAY! LEAVING... <<<");
-    ESP_LOGW(TAG, "=======================================================");
+    if (!id_matches) {
+        ESP_LOGW(TAG, "Rejected /unpair: target Joiner ID does not match this node");
+        return;
+    }
+
+    ESP_LOGW(TAG, "Received identity-matched /unpair; leaving Thread network");
     s_pair_abort_requested = true;
     if (s_join_result_queue != NULL) {
         otError abort_err = OT_ERROR_ABORT;
@@ -393,7 +416,11 @@ static otSrpClientService s_node_srp_service = {
 
 static otError node_srp_register_locked(otInstance *instance)
 {
-    otError err = otSrpClientSetHostName(instance, NODE_SRP_NAME);
+    const otSrpClientHostInfo *host = otSrpClientGetHostInfo(instance);
+    otError err = OT_ERROR_NONE;
+    if (host == NULL || host->mName == NULL || strcmp(host->mName, NODE_SRP_NAME) != 0) {
+        err = otSrpClientSetHostName(instance, NODE_SRP_NAME);
+    }
     if (err != OT_ERROR_NONE && err != OT_ERROR_ALREADY) {
         ESP_LOGE(TAG, "SRP SetHostName failed: %d", (int)err);
         return err;
@@ -416,23 +443,37 @@ static otError node_srp_register_locked(otInstance *instance)
     return OT_ERROR_NONE;
 }
 
+static bool relay_get_gateway_ip(otInstance *instance, otIp6Address *out_addr);
+
 static void relay_announce_task(void *pvParameters)
 {
     (void)pvParameters;
-    for (int i = 0; i < 3 && !s_announce_acked; i++) {
+    for (int i = 0; !s_announce_acked && (i < 4 || (s_announce_pending && i < 30)); i++) {
         if (!s_was_attached || s_pairing_in_progress) break;
         if (i == 0) {
-            vTaskDelay(pdMS_TO_TICKS(1500));
+            vTaskDelay(pdMS_TO_TICKS(500));
+            for (int wait_srp = 0; wait_srp < 3 && !s_pairing_in_progress && s_was_attached; wait_srp++) {
+                bool has_gw = false;
+                if (esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
+                    otInstance *inst = esp_openthread_get_instance();
+                    otIp6Address tmp_gw;
+                    has_gw = (inst != NULL && relay_get_gateway_ip(inst, &tmp_gw));
+                    esp_openthread_lock_release();
+                }
+                if (has_gw) break;
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
         } else {
             int waited_ms = 0;
-            while (s_announce_in_flight && !s_announce_acked && waited_ms < 7000) {
+            while (s_announce_in_flight && !s_announce_acked && waited_ms < 5000) {
+                if (!s_was_attached || s_pairing_in_progress) break;
+                vTaskDelay(pdMS_TO_TICKS(150));
+                waited_ms += 150;
+            }
+            int interval_ms = s_announce_pending ? 2000 : 2500;
+            for (int w = 0; w < interval_ms && !s_announce_acked; w += 200) {
                 if (!s_was_attached || s_pairing_in_progress) break;
                 vTaskDelay(pdMS_TO_TICKS(200));
-                waited_ms += 200;
-            }
-            for (int w = 0; w < 3500 && !s_announce_acked; w += 250) {
-                if (!s_was_attached || s_pairing_in_progress) break;
-                vTaskDelay(pdMS_TO_TICKS(250));
             }
         }
         if (s_announce_acked || !s_was_attached || s_pairing_in_progress) break;
@@ -441,7 +482,8 @@ static void relay_announce_task(void *pvParameters)
             bool attached = (inst != NULL && otThreadGetDeviceRole(inst) >= OT_DEVICE_ROLE_CHILD);
             esp_openthread_lock_release();
             if (attached) {
-                ESP_LOGI(TAG, ">>> Sending Relay Boot Announcement (%d/3) <<<", i + 1);
+                ESP_LOGI(TAG, ">>> Sending Relay Boot/Pair Announcement (#%d, pending=%d) <<<",
+                         i + 1, (int)s_announce_pending);
                 relay_send_state_report_to_gw(s_relay_state, true);
             }
         }
@@ -453,28 +495,39 @@ static void relay_announce_task(void *pvParameters)
 static void ot_state_changed_cb(otChangedFlags aFlags, void *aContext)
 {
     (void)aContext;
-    if ((aFlags & OT_CHANGED_THREAD_ROLE) || (aFlags & OT_CHANGED_THREAD_NETDATA)) {
+    if (aFlags & (OT_CHANGED_THREAD_ROLE | OT_CHANGED_THREAD_NETDATA |
+                  OT_CHANGED_THREAD_PARTITION_ID)) {
         otInstance *instance = esp_openthread_get_instance();
         if (instance != NULL) {
             otDeviceRole role = otThreadGetDeviceRole(instance);
-            ESP_LOGI(TAG, "Thread Role / NetData Changed -> %s (flags=0x%08lx)", otThreadDeviceRoleToString(role), (unsigned long)aFlags);
+                ESP_LOGI(TAG, "Thread Role / NetData Changed -> %s (flags=0x%08lx)", otThreadDeviceRoleToString(role), (unsigned long)aFlags);
+            if ((aFlags & (OT_CHANGED_THREAD_ROLE | OT_CHANGED_THREAD_PARTITION_ID)) &&
+                role >= OT_DEVICE_ROLE_CHILD) {
+                const otExtAddress *addr = otLinkGetExtendedAddress(instance);
+                ESP_LOGI(TAG, "[THREAD_TOPOLOGY] ext_addr=%02x%02x%02x%02x%02x%02x%02x%02x partition=0x%08lx role=%s",
+                         addr->m8[0], addr->m8[1], addr->m8[2], addr->m8[3],
+                         addr->m8[4], addr->m8[5], addr->m8[6], addr->m8[7],
+                         (unsigned long)otThreadGetPartitionId(instance), otThreadDeviceRoleToString(role));
+            }
             if (role == OT_DEVICE_ROLE_CHILD || role == OT_DEVICE_ROLE_ROUTER || role == OT_DEVICE_ROLE_LEADER) {
                 node_srp_register_locked(instance);
-                if (!s_was_attached && !s_announce_started) {
+                if (!s_pairing_in_progress && !s_was_attached && !s_announce_started) {
                     s_was_attached = true;
                     s_announce_started = true;
                     s_announce_acked = false;
+                    s_announce_pending = false;
                     s_announce_in_flight = false;
                     if (xTaskCreate(relay_announce_task, "rel_ann", 3072, NULL, 3, NULL) != pdPASS) {
                         s_announce_started = false;
                     }
-                } else {
+                } else if (!s_pairing_in_progress) {
                     s_was_attached = true;
                 }
             } else if (role == OT_DEVICE_ROLE_DETACHED || role == OT_DEVICE_ROLE_DISABLED) {
                 s_was_attached = false;
                 s_announce_started = false;
                 s_announce_acked = false;
+                s_announce_pending = false;
                 s_announce_in_flight = false;
             }
         }
@@ -505,11 +558,28 @@ static void relay_report_resp_cb(void *aContext, otMessage *aMessage,
                                  const otMessageInfo *aMessageInfo, otError aResult)
 {
     (void)aContext;
-    (void)aMessage;
-    (void)aMessageInfo;
     s_announce_in_flight = false;
-    if (aResult == OT_ERROR_NONE) {
+    if (aResult != OT_ERROR_NONE || aMessage == NULL ||
+        otCoapMessageGetCode(aMessage) != OT_COAP_CODE_CHANGED) return;
+    char status[16] = {0};
+    uint16_t offset = otMessageGetOffset(aMessage);
+    uint16_t length = otMessageGetLength(aMessage) - offset;
+    if (length == 0 || length >= sizeof(status)) return;
+    if (otMessageRead(aMessage, offset, status, length) != length) return;
+    if (strcmp(status, "accepted") == 0) {
         s_announce_acked = true;
+        s_announce_pending = false;
+        if (aMessageInfo != NULL && !otIp6IsAddressUnspecified(&aMessageInfo->mPeerAddr)) {
+            if (!s_has_gateway_addr || memcmp(&s_gateway_addr, &aMessageInfo->mPeerAddr, sizeof(otIp6Address)) != 0) {
+                s_gateway_addr = aMessageInfo->mPeerAddr;
+                s_has_gateway_addr = true;
+                gateway_addr_save_nvs(&s_gateway_addr);
+            }
+        }
+    } else if (strcmp(status, "pending") == 0) {
+        s_announce_pending = true;
+    } else if (strcmp(status, "rejected") == 0) {
+        s_announce_pending = false;
     }
 }
 
@@ -551,8 +621,16 @@ static void relay_send_state_report_to_gw(bool is_on, bool confirmable)
         otCoapMessageGenerateToken(msg, OT_COAP_DEFAULT_TOKEN_LENGTH);
         otCoapMessageAppendUriPathOptions(msg, "report");
         otCoapMessageSetPayloadMarker(msg);
-        char payload[32];
+        char payload[64];
         snprintf(payload, sizeof(payload), "relay:%d", is_on ? 1 : 0);
+        const otExtAddress *joiner_id = otJoinerGetId(instance);
+        if (joiner_id != NULL) {
+            size_t used = strlen(payload);
+            snprintf(payload + used, sizeof(payload) - used,
+                     "|id=%02x%02x%02x%02x%02x%02x%02x%02x",
+                     joiner_id->m8[0], joiner_id->m8[1], joiner_id->m8[2], joiner_id->m8[3],
+                     joiner_id->m8[4], joiner_id->m8[5], joiner_id->m8[6], joiner_id->m8[7]);
+        }
         otMessageAppend(msg, payload, (uint16_t)strlen(payload));
 
         otError err;
@@ -602,11 +680,65 @@ static bool pair_check_restart_requested(int64_t *start_ms, uint32_t *attempt)
     return true;
 }
 
+static volatile uint32_t s_leave_request_seq = 0;
+static volatile uint32_t s_leave_ack_seq = 0;
+
+static void local_leave_response(void *context, otMessage *message,
+                                 const otMessageInfo *info, otError result)
+{
+    (void)info;
+    if (result == OT_ERROR_NONE && message != NULL &&
+        otCoapMessageGetCode(message) == OT_COAP_CODE_CHANGED) {
+        s_leave_ack_seq = (uint32_t)(uintptr_t)context;
+    }
+}
+
+static void relay_notify_local_leave(void)
+{
+    if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) return;
+    otInstance *instance = esp_openthread_get_instance();
+    otIp6Address gateway_addr;
+    if (instance == NULL || otThreadGetDeviceRole(instance) < OT_DEVICE_ROLE_CHILD ||
+        !relay_get_gateway_ip(instance, &gateway_addr)) {
+        esp_openthread_lock_release();
+        return;
+    }
+    const otExtAddress *joiner_id = otJoinerGetId(instance);
+    otMessage *message = otCoapNewMessage(instance, NULL);
+    otError error = OT_ERROR_NO_BUFS;
+    uint32_t seq = ++s_leave_request_seq;
+    s_leave_ack_seq = 0;
+    if (message != NULL && joiner_id != NULL) {
+        char payload[40];
+        snprintf(payload, sizeof(payload), "relay:leave|id=%02x%02x%02x%02x%02x%02x%02x%02x",
+                 joiner_id->m8[0], joiner_id->m8[1], joiner_id->m8[2], joiner_id->m8[3],
+                 joiner_id->m8[4], joiner_id->m8[5], joiner_id->m8[6], joiner_id->m8[7]);
+        otCoapMessageInit(message, OT_COAP_TYPE_CONFIRMABLE, OT_COAP_CODE_POST);
+        otCoapMessageGenerateToken(message, OT_COAP_DEFAULT_TOKEN_LENGTH);
+        otCoapMessageAppendUriPathOptions(message, "report");
+        otCoapMessageSetPayloadMarker(message);
+        otMessageAppend(message, payload, strlen(payload));
+        otMessageInfo info = {0};
+        info.mPeerAddr = gateway_addr;
+        info.mPeerPort = OT_DEFAULT_COAP_PORT;
+        error = otCoapSendRequest(instance, message, &info, local_leave_response,
+                                  (void *)(uintptr_t)seq);
+    }
+    if (error != OT_ERROR_NONE && message != NULL) otMessageFree(message);
+    esp_openthread_lock_release();
+    if (error != OT_ERROR_NONE) return;
+    for (int i = 0; i < 40 && s_leave_ack_seq != seq; i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    ESP_LOGI(TAG, "Local leave notice to Gateway acknowledged=%d", s_leave_ack_seq == seq);
+}
+
 static void pair_reset_and_join(void)
 {
     if (s_pairing_in_progress) {
         return;
     }
+    relay_notify_local_leave();
     s_pairing_in_progress = true;
     s_pair_restart_requested = false;
     s_pair_abort_requested = false;
@@ -643,6 +775,7 @@ static void pair_reset_and_join(void)
     s_was_attached = false;
     s_announce_in_flight = false;
     s_announce_acked = false;
+    s_announce_pending = false;
 
     // 3. Nháy nhanh 200ms 3 lần báo OK đã vào chế độ vào mạng, sau đó tự quay lại hiển thị theo trạng thái relay
     s_led_mode = LED_MODE_BLINK_ACK_3;
@@ -684,7 +817,11 @@ static void pair_reset_and_join(void)
                  (unsigned long)attempt, (esp_timer_get_time() / 1000 - start_ms) / 1000);
 
         otError join_result = OT_ERROR_GENERIC;
-        BaseType_t recv = xQueueReceive(s_join_result_queue, &join_result, pdMS_TO_TICKS(35000));
+        // Let OpenThread try every discovered Joiner Router before restarting.
+        int64_t remaining_ms = 60000 - (esp_timer_get_time() / 1000 - start_ms);
+        BaseType_t recv = (remaining_ms > 0)
+            ? xQueueReceive(s_join_result_queue, &join_result, pdMS_TO_TICKS((uint32_t)remaining_ms))
+            : pdFALSE;
 
         if (s_pair_abort_requested) {
             break;
@@ -696,6 +833,11 @@ static void pair_reset_and_join(void)
         if (recv == pdTRUE && join_result == OT_ERROR_NONE) {
             join_success = true;
             ESP_LOGI(TAG, ">>> JOINER SUCCESS on attempt #%lu! <<<", (unsigned long)attempt);
+            break;
+        }
+
+        if (recv != pdTRUE) {
+            ESP_LOGW(TAG, "Joiner window expired while waiting for OpenThread result");
             break;
         }
 
@@ -750,6 +892,7 @@ static void pair_unpair_clean(void)
     s_announce_started = false;
     s_announce_in_flight = false;
     s_announce_acked = false;
+    s_announce_pending = false;
     s_pair_abort_requested = false;
     s_pair_restart_requested = false;
     ESP_LOGW(TAG, ">>> CLEAN UNPAIR COMPLETE: Thread dataset erased without reboot (relay kept %s) <<<",
@@ -853,7 +996,7 @@ static void relay_heartbeat_task(void *pvParameters)
             bool attached = (instance != NULL && otThreadGetDeviceRole(instance) >= OT_DEVICE_ROLE_CHILD);
             esp_openthread_lock_release();
             if (attached) {
-                relay_send_state_report_to_gw(s_relay_state, false);
+                relay_send_state_report_to_gw(s_relay_state, true);
             }
         }
     }
