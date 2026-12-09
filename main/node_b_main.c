@@ -437,7 +437,7 @@ static otError node_srp_register_locked(otInstance *instance)
         return err;
     }
     otSrpClientSetLeaseInterval(instance, 30);
-    otSrpClientSetKeyLeaseInterval(instance, 120);
+    otSrpClientSetKeyLeaseInterval(instance, 45);
     otSrpClientEnableAutoStartMode(instance, NULL, NULL);
     ESP_LOGI(TAG, "SRP client registered: %s (%s) port %d", NODE_SRP_NAME, NODE_SRP_TYPE, 5683);
     return OT_ERROR_NONE;
@@ -448,11 +448,11 @@ static bool relay_get_gateway_ip(otInstance *instance, otIp6Address *out_addr);
 static void relay_announce_task(void *pvParameters)
 {
     (void)pvParameters;
-    for (int i = 0; !s_announce_acked && (i < 4 || (s_announce_pending && i < 30)); i++) {
+    for (int i = 0; !s_announce_acked && (i < 6 || (s_announce_pending && i < 30)); i++) {
         if (!s_was_attached || s_pairing_in_progress) break;
         if (i == 0) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            for (int wait_srp = 0; wait_srp < 3 && !s_pairing_in_progress && s_was_attached; wait_srp++) {
+            vTaskDelay(pdMS_TO_TICKS(150));
+            for (int wait_srp = 0; wait_srp < 2 && !s_pairing_in_progress && s_was_attached; wait_srp++) {
                 bool has_gw = false;
                 if (esp_openthread_lock_acquire(pdMS_TO_TICKS(100))) {
                     otInstance *inst = esp_openthread_get_instance();
@@ -461,16 +461,16 @@ static void relay_announce_task(void *pvParameters)
                     esp_openthread_lock_release();
                 }
                 if (has_gw) break;
-                vTaskDelay(pdMS_TO_TICKS(200));
+                vTaskDelay(pdMS_TO_TICKS(120));
             }
         } else {
             int waited_ms = 0;
             while (s_announce_in_flight && !s_announce_acked && waited_ms < 5000) {
                 if (!s_was_attached || s_pairing_in_progress) break;
-                vTaskDelay(pdMS_TO_TICKS(150));
-                waited_ms += 150;
+                vTaskDelay(pdMS_TO_TICKS(120));
+                waited_ms += 120;
             }
-            int interval_ms = s_announce_pending ? 2000 : 2500;
+            int interval_ms = (i <= 2 && !s_announce_pending) ? 800 : (s_announce_pending ? 1800 : 2200);
             for (int w = 0; w < interval_ms && !s_announce_acked; w += 200) {
                 if (!s_was_attached || s_pairing_in_progress) break;
                 vTaskDelay(pdMS_TO_TICKS(200));
@@ -698,9 +698,15 @@ static void relay_notify_local_leave(void)
     if (!esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) return;
     otInstance *instance = esp_openthread_get_instance();
     otIp6Address gateway_addr;
-    if (instance == NULL || otThreadGetDeviceRole(instance) < OT_DEVICE_ROLE_CHILD ||
-        !relay_get_gateway_ip(instance, &gateway_addr)) {
+    if (instance == NULL || otThreadGetDeviceRole(instance) < OT_DEVICE_ROLE_CHILD) {
         esp_openthread_lock_release();
+        return;
+    }
+    // Chủ động gỡ Host + Key-Lease trên SRP Server trước khi xóa khóa ECDSA trong NVS, tránh Name Conflict Error 6
+    otSrpClientRemoveHostAndServices(instance, true, true);
+    if (!relay_get_gateway_ip(instance, &gateway_addr)) {
+        esp_openthread_lock_release();
+        vTaskDelay(pdMS_TO_TICKS(150));
         return;
     }
     const otExtAddress *joiner_id = otJoinerGetId(instance);
@@ -773,6 +779,7 @@ static void pair_reset_and_join(void)
 
     gateway_addr_clear_nvs();
     s_was_attached = false;
+    s_announce_started = false;
     s_announce_in_flight = false;
     s_announce_acked = false;
     s_announce_pending = false;
@@ -849,6 +856,8 @@ static void pair_reset_and_join(void)
 
     if (join_success && !s_pair_abort_requested) {
         ESP_LOGI(TAG, ">>> PAIR SUCCESS! Joined Thread network. Enabling Thread... <<<");
+        // Hạ cờ s_pairing_in_progress TRƯỚC khi bật Thread để ot_state_changed_cb chắc chắn khởi chạy relay_announce_task ngay lập tức!
+        s_pairing_in_progress = false;
         if (esp_openthread_lock_acquire(portMAX_DELAY)) {
             otThreadSetEnabled(instance, true);
             esp_openthread_lock_release();
@@ -859,8 +868,8 @@ static void pair_reset_and_join(void)
             otJoinerStop(instance);
             esp_openthread_lock_release();
         }
+        s_pairing_in_progress = false;
     }
-    s_pairing_in_progress = false;
     if (s_pair_restart_requested && !s_pair_abort_requested) {
         s_pair_restart_requested = false;
         if (s_pair_task_handle != NULL) {
@@ -871,7 +880,14 @@ static void pair_reset_and_join(void)
 
 static void pair_unpair_clean(void)
 {
-    // Chờ gói CoAP ACK truyền xong qua radio trước khi tắt Thread
+    if (esp_openthread_lock_acquire(pdMS_TO_TICKS(150))) {
+        otInstance *instance = esp_openthread_get_instance();
+        if (instance != NULL && otThreadGetDeviceRole(instance) >= OT_DEVICE_ROLE_CHILD) {
+            otSrpClientRemoveHostAndServices(instance, true, true);
+        }
+        esp_openthread_lock_release();
+    }
+    // Chờ gói CoAP ACK + SRP Remove truyền xong qua radio trước khi tắt Thread
     vTaskDelay(pdMS_TO_TICKS(300));
 
     if (esp_openthread_lock_acquire(portMAX_DELAY)) {
